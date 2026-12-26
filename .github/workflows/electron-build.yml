@@ -1,4 +1,8 @@
-name: Electron packaging rehearsal
+# WINDOWS-ONLY: Linux and macOS legs removed. Builds only:
+#   - windows-2022 / win32 x64   (VoiceStudio-*-win-x64.exe)
+#   - windows-11-arm / win32 arm64 (experimental, VoiceStudio-*-win-arm64.exe)
+# To build x64 only, delete the windows-11-arm matrix entry below.
+name: Electron packaging rehearsal (Windows only)
 
 # Explicitly artifact-only: no tag, schedule, release, or publishing permission.
 on:
@@ -27,14 +31,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Same Jammy runner as electron-release.yml, so a rehearsal proves the release build.
-          - runner: ubuntu-22.04
-            platform: linux
-            arch: x64
-            target: x86_64-unknown-linux-gnu
-            flags: --linux --x64
-            gguf_platform: linux-x86_64
-            local_runtime: true
           - runner: windows-2022
             platform: win32
             arch: x64
@@ -53,22 +49,6 @@ jobs:
             local_runtime: true
             # New target: report failures without hiding the other legs.
             experimental: true
-          - runner: macos-15
-            platform: darwin
-            arch: arm64
-            target: aarch64-apple-darwin
-            flags: --mac --arm64
-            gguf_platform: darwin-arm64
-            local_runtime: true
-          - runner: macos-15-intel
-            platform: darwin
-            arch: x64
-            target: x86_64-apple-darwin
-            flags: --mac --x64
-            # No GGUF runtime: Intel Macs cannot run the local backend.
-            gguf_platform: ''
-            # PyTorch no longer ships the required macOS Intel wheels.
-            local_runtime: false
     defaults:
       run:
         shell: bash
@@ -98,19 +78,6 @@ jobs:
         with:
           version: '0.12.13'
           enable-cache: false
-      - name: Linux native dependencies
-        if: runner.os == 'Linux'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          helper=.github/scripts/apt-retry.sh
-          # An older release tag predates the helper; take it from this workflow's commit.
-          if [ ! -f "$helper" ]; then
-            helper="$RUNNER_TEMP/apt-retry.sh"
-            gh api -H "Accept: application/vnd.github.raw" \
-              "repos/$GITHUB_REPOSITORY/contents/.github/scripts/apt-retry.sh?ref=$GITHUB_SHA" > "$helper"
-          fi
-          bash "$helper" install libasound2-dev libxdo-dev libxtst-dev libx11-dev libxkbcommon-dev libwayland-dev libssl-dev pkg-config xvfb zsync
       - name: Bundle pinned uv for the host architecture
         run: node electron/scripts/stage-bundled-uv.mjs
       - name: Stage the OmniVoice GGUF runtime
@@ -131,22 +98,12 @@ jobs:
           SUPERMETRY_APP_HOST: ${{ vars.SUPERMETRY_APP_HOST || secrets.SUPERMETRY_APP_HOST }}
         run: |
           bun x electron-builder --config electron-builder.config.mjs ${{ matrix.flags }} --publish never
-          if [ "$RUNNER_OS" = Linux ]; then
-            node scripts/embed-appimage-update.mjs
-          fi
           node tests/packaging-contract.mjs --artifact
           node tests/update-package-contract.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
           node ../scripts/create_store_artifact_manifest.mjs --platform=${{ matrix.platform }} --arch=${{ matrix.arch }}
       - name: Packaged startup smoke test
         working-directory: electron
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            for image in release/VoiceStudio-*-linux-x64.AppImage; do
-              VOICESTUDIO_PACKAGED_EXE="electron/$image" xvfb-run -a node tests/packaged-smoke.mjs --setup
-            done
-          else
-            node tests/packaged-smoke.mjs --setup
-          fi
+        run: node tests/packaged-smoke.mjs --setup
       # The packaged smoke test runs the unpacked app; this installs the real
       # installer (#4700: the Windows on ARM one finished without the app).
       - name: Install the Windows installer and find the app
@@ -159,12 +116,7 @@ jobs:
         timeout-minutes: 25
         env:
           VOICESTUDIO_RUNTIME_TIMEOUT_MS: '1200000'
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a node tests/packaged-smoke.mjs --install
-          else
-            node tests/packaged-smoke.mjs --install
-          fi
+        run: node tests/packaged-smoke.mjs --install
       - name: Save installers and updater metadata for review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
