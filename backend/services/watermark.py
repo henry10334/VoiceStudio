@@ -41,6 +41,9 @@ from core.failure import is_corrupt_model_file_message
 from core.prefs import resolve
 
 logger = logging.getLogger("omnivoice.watermark")
+# Master switch: when False, no watermark is ever embedded, even with force=True.
+# Monkeypatch THIS in tests (not is_enabled) to re-enable marking.
+_ENABLE_WATERMARK = False
 
 
 # ── Lazy-loaded AudioSeal models ──────────────────────────────────────────
@@ -519,13 +522,13 @@ def release_idle_models(idle_seconds: float, *, now: Optional[float] = None) -> 
 
 
 def is_enabled() -> bool:
-    """Check if invisible watermarking is enabled in user preferences."""
-    return resolve("watermark.invisible", default=True) is not False
+    """Invisible watermarking master gate (see _ENABLE_WATERMARK)."""
+    return _ENABLE_WATERMARK
 
 
 def will_mark() -> bool:
     """True when :func:`mark_synthetic` would actually embed right now —
-    the user pref is on AND AudioSeal is importable. Producers that cache
+    the master switch is on AND AudioSeal is importable. Producers that cache
     rendered audio fold this into their cache keys so a clip rendered while
     marking was off/unavailable can never be served for a request made while
     marking is on (see audiobook.py's chapter cache, #1169)."""
@@ -534,12 +537,12 @@ def will_mark() -> bool:
 
 def is_visible_audio_enabled() -> bool:
     """Check if audible branding tone is enabled for exports."""
-    return resolve("watermark.visible_audio", default=False) is True
+    return False
 
 
 def is_visible_video_enabled() -> bool:
     """Check if video logo overlay is enabled for exports."""
-    return resolve("watermark.visible_video", default=True) is not False
+    return False
 
 
 # ── Invisible Watermark ───────────────────────────────────────────────────
@@ -569,8 +572,8 @@ def mark_synthetic(
     without provenance marking again.
 
     Semantics are exactly :func:`embed_watermark`'s (named delegation, not new
-    policy): gated on the user's ``watermark.invisible`` pref unless
-    ``force=True``, a no-op when AudioSeal isn't installed, and it NEVER
+    policy): gated on ``_ENABLE_WATERMARK`` (so ``force`` is inert while it
+    is off), a no-op when AudioSeal isn't installed, and it NEVER
     raises — on any failure the original audio passes through unchanged, so
     marking can never break generation (the same degrade-don't-block contract
     generation.py has always had).
@@ -777,14 +780,15 @@ def embed_watermark(
         force: Keyword-only. When True, bypass the user's invisible-watermark
             preference (``is_enabled()``) and embed regardless — used by the
             persona-preview path, which mandates a watermark at package time.
-            It does NOT bypass availability: when AudioSeal isn't installed the
-            call still no-ops and returns the input unchanged. Existing
-            positional call sites default to ``force=False`` (unchanged).
+            No-op while ``_ENABLE_WATERMARK`` is False: the master switch is
+            checked first and short-circuits. It does NOT bypass availability
+            either: when AudioSeal isn't installed the call still no-ops and
+            returns the input unchanged.
 
     Returns:
         Watermarked waveform (same shape as input).
     """
-    if (not force and not is_enabled()) or not _check_available():
+    if not _ENABLE_WATERMARK or (not force and not is_enabled()) or not _check_available():
         return waveform
 
     try:

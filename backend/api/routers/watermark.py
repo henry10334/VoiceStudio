@@ -13,7 +13,13 @@ from api.dependencies import consumer_generation, require_consumer_reads_admin_w
 # decoding on this router goes through services.audio_io.load_audio, which
 # degrades to soundfile/ffmpeg when torchaudio is unusable.
 
-from services.watermark import detect_watermark, is_enabled, _check_available
+from services.watermark import (
+    detect_watermark,
+    is_enabled,
+    is_visible_audio_enabled,
+    is_visible_video_enabled,
+    _check_available,
+)
 from core.upload_copy import copy_upload
 from core.prefs import get as pref_get, set_ as pref_set
 from core.public_errors import public_failure
@@ -83,8 +89,9 @@ def watermark_status():
     """Return current watermark configuration."""
     return {
         "invisible_enabled": is_enabled(),
-        "visible_audio_enabled": pref_get("watermark.visible_audio", False),
-        "visible_video_enabled": pref_get("watermark.visible_video", True),
+        "invisible_forced_off": not is_enabled() and pref_get("watermark.invisible", True),
+        "visible_audio_enabled": is_visible_audio_enabled(),
+        "visible_video_enabled": is_visible_video_enabled(),
         "audioseal_available": _check_available(),
     }
 
@@ -104,7 +111,7 @@ def update_watermark_settings(
         pref_set("watermark.visible_video", visible_video)
 
     return {
-        "invisible_enabled": pref_get("watermark.invisible", True),
-        "visible_audio_enabled": pref_get("watermark.visible_audio", False),
-        "visible_video_enabled": pref_get("watermark.visible_video", True),
+        "invisible_enabled": is_enabled(),
+        "visible_audio_enabled": is_visible_audio_enabled(),
+        "visible_video_enabled": is_visible_video_enabled(),
     }

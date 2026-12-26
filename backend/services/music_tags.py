@@ -60,9 +60,8 @@ def write_tags(path: Path, data: dict):
     credits = data.get("credits") or {}
     style = data.get("direction") or {}
     lyrics = data.get("lyrics", "")
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     cover = artwork(credits.get("cover", 0))
-    # Standard fields for players, plus a lossless copy for VoiceStudio.
+    # Standard fields for players.
     fields = [
         ("title", "TIT2", "©nam", credits.get("title")),
         ("artist", "TPE1", "©ART", credits.get("artist")),
@@ -80,7 +79,6 @@ def write_tags(path: Path, data: dict):
                 audio[key] = value
         if lyrics:
             audio["lyrics"] = lyrics
-        audio[_LABEL] = payload
         picture = Picture()
         picture.type, picture.mime, picture.data = 3, "image/png", cover
         picture.width = picture.height = 512
@@ -101,7 +99,6 @@ def write_tags(path: Path, data: dict):
                 audio[key] = [value]
         if lyrics:
             audio["©lyr"] = [lyrics]
-        audio["----:com.apple.iTunes:" + _LABEL] = [payload.encode()]
         audio["covr"] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_PNG)]
         audio.save()
     else:
@@ -116,7 +113,6 @@ def write_tags(path: Path, data: dict):
         tags.delall("USLT")
         if lyrics:
             tags.add(id3.USLT(encoding=3, lang="und", text=lyrics))
-        tags.add(id3.TXXX(encoding=3, desc=_LABEL, text=[payload]))
         tags.add(id3.APIC(encoding=3, mime="image/png", type=3, data=cover))
         if wav is not None:
             wav.save()
