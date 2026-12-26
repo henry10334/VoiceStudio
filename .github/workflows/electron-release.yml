@@ -523,7 +523,11 @@ jobs:
           path: release-assets
       # WINDOWS-ONLY replacement for prepare_electron_release.py, which
       # fails closed unless mac-*.dmg / linux-*.deb / darwin / linux feeds
-      # are also present. This checks the Windows x64 installer + feed.
+      # are also present. This checks the Windows x64 installer + feed and
+      # writes the two files prepare_electron_release.py used to produce
+      # that later steps still read unconditionally: SHA256SUMS.txt here,
+      # and RELEASE_NOTES.md below (release_signing_notes.py fails with
+      # FileNotFoundError when it is missing).
       - name: Validate Windows assets before creating a release
         run: |
           VERSION="${TAG#v}"
@@ -532,6 +536,24 @@ jobs:
           ls -lh release-assets/
           (cd release-assets && sha256sum VoiceStudio-* electron-*.yml store-artifact-manifest-*.json 2>/dev/null > SHA256SUMS.txt || true)
           cat release-assets/SHA256SUMS.txt
+          # RELEASE_NOTES.md input for release_signing_notes.py: the
+          # CHANGELOG.md section for this version (what
+          # prepare_electron_release.py extracted), falling back to
+          # [Unreleased] on main, then to a one-line stub. Never fail here.
+          VERSION="$VERSION" python3 - <<'PYEOF'
+          import os, re
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          def section_for(heading):
+              m = re.search(rf"^## \[{re.escape(heading)}\][^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+              return m.group(1).strip() if m and m.group(1).strip() else ""
+          notes = section_for(version) or section_for("Unreleased")
+          if not notes:
+              notes = f"VoiceStudio {version} (Windows-only build)."
+          Path("release-assets/RELEASE_NOTES.md").write_text(notes + "\n", encoding="utf-8")
+          PYEOF
+          cat release-assets/RELEASE_NOTES.md
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: electron-signing-*
@@ -544,6 +566,9 @@ jobs:
           gh api -H "Accept: application/vnd.github.raw" \
             "repos/$GITHUB_REPOSITORY/contents/scripts/release_signing_notes.py?ref=$GITHUB_SHA" \
             > "$RUNNER_TEMP/release_signing_notes.py"
+          # Defensive: created by the Validate step above; if it is ever
+          # missing, an empty file beats crashing in release_signing_notes.py.
+          test -f release-assets/RELEASE_NOTES.md || : > release-assets/RELEASE_NOTES.md
           # One download-and-signing table (desktop and phones) leads the notes, so
           # downloaders see it before the changelog section and its Highlights.
           NOTES_ARGS=(--assets release-assets --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG")
