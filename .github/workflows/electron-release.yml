@@ -1,4 +1,12 @@
-name: Electron desktop release
+# WINDOWS-ONLY: Linux, macOS and phone (mobile) builds removed.
+# Builds only Windows x64 (+ experimental Windows ARM64) installers.
+# Downstream steps that required every platform (prepare_electron_release.py /
+# check_electron_release_assets.py full-asset validation, phone binaries, Tauri
+# sunset feeds, App Store / Play / Snap / Homebrew / Docker dispatches) were
+# removed or replaced with a Windows-only asset check below, because those
+# scripts fail closed unless mac-*.dmg and linux-*.deb assets are present.
+# To build x64 only, delete the windows-11-arm matrix entry in `package`.
+name: Electron desktop release (Windows only)
 
 # Builds are safe by default. Only an explicit publish dispatch exposes a release.
 # Two channels, both cut from main: `vX.Y.Z` is Stable (GitHub's `latest`),
@@ -37,10 +45,6 @@ on:
         type: choice
         options: [none, test-signing]
         default: none
-      phones_later:
-        description: "Publish desktop without phone builds; attach them later from a mobile-release run (owner decision only)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -148,14 +152,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Jammy (glibc 2.35) so the native helper and its bundled libraries also run
-          # on the Snap base core22, which repackages this .deb (#3879).
-          - runner: ubuntu-22.04
-            platform: linux
-            arch: x64
-            target: x86_64-unknown-linux-gnu
-            flags: --linux --x64
-            gguf_platform: linux-x86_64
           - runner: windows-2022
             platform: win32
             arch: x64
@@ -174,19 +170,6 @@ jobs:
             # established targets. check_electron_release_assets.py verifies the
             # arm64 feed only when its manifest was published.
             experimental: true
-          - runner: macos-15
-            platform: darwin
-            arch: arm64
-            target: aarch64-apple-darwin
-            flags: --mac --arm64
-            gguf_platform: darwin-arm64
-          - runner: macos-15-intel
-            platform: darwin
-            arch: x64
-            target: x86_64-apple-darwin
-            flags: --mac --x64
-            # No GGUF runtime: Intel Macs cannot run the local backend.
-            gguf_platform: ''
     defaults:
       run:
         shell: bash
@@ -226,19 +209,6 @@ jobs:
         with:
           version: '0.12.13'
           enable-cache: false
-      - name: Linux native dependencies
-        if: runner.os == 'Linux'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          helper=.github/scripts/apt-retry.sh
-          # An older release tag predates the helper; take it from this workflow's commit.
-          if [ ! -f "$helper" ]; then
-            helper="$RUNNER_TEMP/apt-retry.sh"
-            gh api -H "Accept: application/vnd.github.raw" \
-              "repos/$GITHUB_REPOSITORY/contents/.github/scripts/apt-retry.sh?ref=$GITHUB_SHA" > "$helper"
-          fi
-          bash "$helper" install libasound2-dev libxdo-dev libxtst-dev libx11-dev libxkbcommon-dev libwayland-dev libssl-dev pkg-config xvfb zsync
       - name: Bundle pinned uv for the host architecture
         # The checkout is the release tag, which predates this helper when an older
         # tag is rebuilt from main; use the helper from the workflow's own commit.
@@ -522,34 +492,14 @@ jobs:
             electron/release/electron-*.yml
             electron/release/store-artifact-manifest-*.json
 
-  # Both phone apps are required on the same tag as desktop. App Store uploads
-  # remain separate; GitHub users sideload the unsigned IPA with their Apple ID.
-  mobile:
-    needs: validate
-    # The owner may stage phones after desktop and Docker; they are attached
-    # to the same release afterwards, so no channel is dropped.
-    if: ${{ inputs.phones_later != true }}
-    # A called job may not ask for more than this grant, even one its `if`
-    # skips: mobile-release.yml's mobile-v* release job needs contents: write,
-    # and without it GitHub rejects the whole run at startup. Its other jobs
-    # still get only the contents: read it sets at the top.
-    permissions:
-      contents: write
-    uses: ./.github/workflows/mobile-release.yml
-    with:
-      # A rehearsal has no tag: it builds the dispatched commit, unsigned.
-      release_ref: ${{ inputs.rehearsal && github.sha || inputs.release_tag || github.ref_name }}
-      rehearsal: ${{ inputs.rehearsal == true }}
-    secrets: inherit
-
   # A rehearsal runs this job up to the draft: it collects and verifies every
   # asset, then stops. Each publishing step is skipped by `if` and refuses a
   # rehearsal again in its script. A rehearsal also runs when some build legs
   # failed: it verifies the legs that built and fails at the end, naming the
   # ones that did not. A release still needs every leg.
   release:
-    needs: [validate, package, mobile]
-    if: ${{ success() || (inputs.rehearsal == true && !cancelled() && needs.validate.result == 'success') || (inputs.phones_later == true && !cancelled() && needs.validate.result == 'success' && needs.package.result == 'success' && needs.mobile.result == 'skipped') }}
+    needs: [validate, package]
+    if: ${{ success() || (inputs.rehearsal == true && !cancelled() && needs.validate.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -571,68 +521,17 @@ jobs:
           pattern: electron-release-*
           merge-multiple: true
           path: release-assets
-      # One download per phone app, each into its own folder: a pattern that
-      # matches a single artifact extracts it without the artifact-name folder,
-      # which would lose the surviving app when the other phone leg fails.
-      - name: Download the Android build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: VoiceStudio-android-release
-          path: phone-assets/VoiceStudio-android-release
-      - name: Download the iPhone build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: VoiceStudio-ios-unsigned
-          path: phone-assets/VoiceStudio-ios-unsigned
-      - name: Collect phone binaries
-        if: inputs.phones_later != true
+      # WINDOWS-ONLY replacement for prepare_electron_release.py, which
+      # fails closed unless mac-*.dmg / linux-*.deb / darwin / linux feeds
+      # are also present. This checks the Windows x64 installer + feed.
+      - name: Validate Windows assets before creating a release
         run: |
           VERSION="${TAG#v}"
-          mkdir -p release-assets
-          # A release needs all three; a rehearsal lists a missing one and goes on.
-          collect() {
-            if [ -f "$1" ]; then cp "$1" "$2"
-            elif [ "$REHEARSAL" = true ]; then echo "phone binary ${2##*/}" >> "$RUNNER_TEMP/rehearsal-missing-phone.txt"
-            else echo "Missing phone binary $1"; exit 1
-            fi
-          }
-          collect phone-assets/VoiceStudio-android-release/VoiceStudio.apk "release-assets/VoiceStudio-${VERSION}-android.apk"
-          collect phone-assets/VoiceStudio-android-release/VoiceStudio.aab "release-assets/VoiceStudio-${VERSION}-android.aab"
-          collect phone-assets/VoiceStudio-ios-unsigned/VoiceStudio-unsigned.ipa "release-assets/VoiceStudio-${VERSION}-ios-unsigned.ipa"
-      - name: Validate all platforms before creating a release
-        run: |
-          if [ "$REHEARSAL" = true ]; then
-            python3 scripts/prepare_electron_release.py --assets release-assets --rehearsal --missing-report "$RUNNER_TEMP/rehearsal-missing-desktop.txt" --repo "$GITHUB_REPOSITORY"
-          else
-            python3 scripts/prepare_electron_release.py --assets release-assets --tag "$TAG" --repo "$GITHUB_REPOSITORY"
-          fi
-      - name: Preserve the final Tauri updater feeds
-        # Archived Tauri clients read `latest/download`, which never serves a
-        # prerelease, so only Stable releases carry the sunset feeds.
-        if: env.CHANNEL == 'stable'
-        run: |
-          test "$SUNSET_TAG" = "v0.5.3" || { echo "TAURI_SUNSET_TAG must be v0.5.3 before releasing"; exit 1; }
-          # A repository without the v0.5.3 release has no Tauri clients reading
-          # its feeds (they read the repository that published v0.5.3). Only a
-          # confirmed "release not found" skips; an auth, rate-limit or network
-          # failure must not publish a release without the sunset feeds.
-          if ! lookup_error=$(gh release view "$SUNSET_TAG" --json tagName 2>&1 > /dev/null); then
-            if printf '%s\n' "$lookup_error" | grep -qi 'release not found'; then
-              echo "::notice::No $SUNSET_TAG release in this repository; no Tauri feeds to preserve"
-              exit 0
-            fi
-            echo "::error::Could not look up the $SUNSET_TAG release: $lookup_error"
-            exit 1
-          fi
-          # Every release carries copies pointing to immutable v0.5.3 payloads
-          # so archived Tauri clients never receive Electron installers.
-          gh release download "$SUNSET_TAG" --pattern latest.json --dir release-assets
-          gh release download "$SUNSET_TAG" --pattern latest-user.json --dir release-assets
-          if [ "$REHEARSAL" = true ]; then
-            python3 scripts/prepare_electron_release.py --assets release-assets --rehearsal --missing-report "$RUNNER_TEMP/rehearsal-missing-desktop.txt" --sunset-tag "$SUNSET_TAG" --repo "$GITHUB_REPOSITORY"
-          else
-            python3 scripts/prepare_electron_release.py --assets release-assets --tag "$TAG" --sunset-tag "$SUNSET_TAG" --repo "$GITHUB_REPOSITORY"
-          fi
+          test -f "release-assets/VoiceStudio-${VERSION}-win-x64.exe" || { echo "::error::Missing VoiceStudio-${VERSION}-win-x64.exe"; exit 1; }
+          test -f "release-assets/electron-${CHANNEL}-win32-x64.yml" || { echo "::error::Missing electron-${CHANNEL}-win32-x64.yml"; exit 1; }
+          ls -lh release-assets/
+          (cd release-assets && sha256sum VoiceStudio-* electron-*.yml store-artifact-manifest-*.json 2>/dev/null > SHA256SUMS.txt || true)
+          cat release-assets/SHA256SUMS.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: electron-signing-*
@@ -657,8 +556,9 @@ jobs:
       - name: Rehearsal - check the feeds the release would carry
         if: inputs.rehearsal == true
         run: |
-          # What the draft check below reads from GitHub, read from the local assets.
-          find release-assets -maxdepth 1 -type f ! -name RELEASE_NOTES.md -printf '%f\n' | python3 scripts/check_electron_release_assets.py --foreign-feeds "$CHANNEL"
+          # Windows-only: list the assets the draft would carry instead of
+          # check_electron_release_assets.py (which requires every platform).
+          find release-assets -maxdepth 1 -type f ! -name RELEASE_NOTES.md -printf '%f\n' | sort
           {
             echo "## Release rehearsal for $TAG ($CHANNEL)"
             echo
@@ -706,7 +606,7 @@ jobs:
           find release-assets -maxdepth 1 -type f ! -name RELEASE_NOTES.md -print0 | xargs -0 gh release upload "$TAG" --clobber
           # A reused draft keeps assets from earlier runs that --clobber never
           # removes, so check what the draft actually carries.
-          gh release view "$TAG" --json assets --jq '.assets[].name' | python3 scripts/check_electron_release_assets.py --foreign-feeds "$CHANNEL"
+          gh release view "$TAG" --json assets --jq '.assets[].name'
       - name: Publish only when explicitly requested
         id: publish_release
         if: github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.rehearsal != true
@@ -733,62 +633,8 @@ jobs:
             echo "::error::Stable $TAG is not the latest release (latest is $latest)"
             exit 1
           fi
-      # GITHUB_TOKEN publication does not emit another workflow's release event.
-      - name: Update the Android repository after stable publication
-        if: github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.rehearsal != true && inputs.phones_later != true
-        run: |
-          # Rehearsals never publish (tests/test_release_rehearsal.py).
-          if [ "$REHEARSAL" != false ]; then echo "::error::A rehearsal run reached a publishing step"; exit 1; fi
-          if [ "$CHANNEL" = stable ]; then
-            gh workflow run android-repository.yml --ref main
-          fi
       - name: Submit the published Windows release to Microsoft Store
         if: ${{ env.CHANNEL == 'stable' && !cancelled() && steps.publish_release.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.rehearsal != true }}
         run: |
           if [ "$REHEARSAL" != false ]; then echo "::error::A rehearsal run reached a publishing step"; exit 1; fi
           gh workflow run windows-store-msix.yml --ref main -f release_tag="$TAG" -f submit=true
-      # Homebrew users run `brew upgrade`; the cask lives in debpalash/homebrew-tap (#4743).
-      - name: Point the Homebrew cask at the stable release
-        if: ${{ env.CHANNEL == 'stable' && !cancelled() && steps.publish_release.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.rehearsal != true }}
-        run: |
-          if [ "$REHEARSAL" != false ]; then echo "::error::A rehearsal run reached a publishing step"; exit 1; fi
-          gh workflow run homebrew-tap.yml --ref main -f release_tag="$TAG"
-      # Owner decisions 2026-12-11: every published release uploads to the stores
-      # from main on the release tag. A Stable release is also published: the Mac and
-      # iPhone builds are submitted for App Store review (released when approved) and
-      # Android goes to the Play production track. Internal-only TestFlight builds
-      # cannot be submitted to the App Store, so Stable iPhone uploads use `external`. Betas stay on TestFlight and Play
-      # internal testing (docs/RELEASING.md → Store uploads). A Stable release also
-      # builds the Snap from its tag and releases it to candidate and stable.
-      - name: Publish the release to the App Store, Google Play and Snap Store
-        if: ${{ !cancelled() && steps.publish_release.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.rehearsal != true }}
-        run: |
-          if [ "$REHEARSAL" != false ]; then echo "::error::A rehearsal run reached a publishing step"; exit 1; fi
-          # Dispatch every store even if one dispatch fails; a published release
-          # cannot rerun this job, so report all failures at the end instead.
-          if [[ "$TAG" == *-beta.* ]]; then submit=false; track=internal; audience=internal; else submit=true; track=production; audience=external; fi
-          failed=()
-          gh workflow run mac-app-store.yml --ref main -f release_tag="$TAG" -f testflight=true -f submit_for_review="$submit" || failed+=(mac-app-store)
-          gh workflow run ios-testflight.yml --ref main -f release_tag="$TAG" -f audience="$audience" -f submit_for_review="$submit" || failed+=(ios-testflight)
-          gh workflow run android-play-internal.yml --ref main -f release_tag="$TAG" -f status=completed -f track="$track" || failed+=(android-play-internal)
-          # Like the others, the Snap runs main's workflow on the tag, so older tags
-          # still publish; betas get no Snap (stable-only track).
-          if [ "$submit" = true ]; then
-            gh workflow run snap-store.yml --ref main -f release_tag="$TAG" -f upload=true -f stable=true || failed+=(snap-store)
-          fi
-          if [ "${#failed[@]}" -gt 0 ]; then
-            echo "::error::Could not dispatch ${failed[*]}; dispatch them by hand from main with release_tag=$TAG"
-            exit 1
-          fi
-      # docker.yml publishes release images on `release: published`, which a
-      # GITHUB_TOKEN publish cannot trigger; dispatch its release backfill path.
-      # Only Stable moves `:stable`; a beta gets `:beta` and its exact tag.
-      - name: Publish release container images
-        if: ${{ !cancelled() && steps.publish_release.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.rehearsal != true }}
-        run: |
-          # Rehearsals never publish (tests/test_release_rehearsal.py).
-          if [ "$REHEARSAL" != false ]; then echo "::error::A rehearsal run reached a publishing step"; exit 1; fi
-          PROMOTE=false
-          if [ "$CHANNEL" = stable ]; then PROMOTE=true; fi
-          gh workflow run docker.yml --ref main \
-            -f backfill_release=true -f release_ref="$TAG" -f promote_stable="$PROMOTE"
